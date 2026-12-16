@@ -8,7 +8,13 @@ Unit tests are executed using `vitest` and are located in the `src/__tests__/` d
 npm test
 ```
 
-These tests run in the CI environment as well.
+The app's Vitest setup imports `@testing-library/jest-dom/vitest` to register the DOM matchers and their TypeScript types. The parser and database workspaces have separate suites:
+
+```bash
+npm test --workspaces --if-present
+```
+
+The app tests run in the CI environment as well.
 
 More information about Vitest can be found in their [documentation](https://vitest.dev/).
 
