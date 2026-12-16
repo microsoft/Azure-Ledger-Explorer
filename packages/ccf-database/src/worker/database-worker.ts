@@ -5,9 +5,10 @@
 
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import { runMigrations, dropAllTables, clearAllTables, verifyTables } from '../migrations/migrations';
-import { DATABASE_PATH } from '../constants';
+import { DATABASE_PATH, DATABASE_FILENAME } from '../constants';
 import type { Database as SQLiteDB } from '@sqlite.org/sqlite-wasm';
 import { shouldDecodeCborValue } from '../utilities/decode-cbor-tables';
+import { LedgerChunkV2, MerkleTree, cborArrayToText } from '@microsoft/ccf-ledger-parser';
 
 const log = (...args: unknown[]) => console.warn('[DB Worker]', ...args);
 const error = (...args: unknown[]) => console.error('[DB Worker]', ...args);
@@ -101,9 +102,19 @@ const execSQL = (db: SQLiteDB, sql: string, bind?: unknown[]): unknown[] => {
 let db: SQLiteDB;
 
 // Module-level Merkle tree state - persists across insertLedgerFile calls
-// This avoids expensive serialization/deserialization via postMessage
-// Using 'unknown' since the actual MerkleTree type is dynamically imported
-let currentMerkleTree: unknown = null;
+// This avoids expensive serialization/deserialization via postMessage.
+let currentMerkleTree: InstanceType<typeof MerkleTree> | null = null;
+
+// Resolvers for streaming-export backpressure ACKs, keyed by message id.
+// The export loop parks a resolver here after posting each chunk and awaits
+// it; the matching 'exportAck' message resolves it so the next chunk is sent.
+// The resolver reports whether the wait ended via a client abort.
+const pendingExportAcks = new Map<number, (aborted: boolean) => void>();
+
+// Export ids the client has abandoned (consumer error / stopped reading).
+// Recorded so an abort that races ahead of the parked resolver still stops
+// the loop on its next iteration instead of hanging forever.
+const abortedExports = new Set<number>();
 
 initializeSQLite().then((database) => {
   db = database;
@@ -121,6 +132,32 @@ initializeSQLite().then((database) => {
 self.onmessage = async (event: MessageEvent) => {
   const { type, id, payload } = event.data;
 
+  // Backpressure ACK for streaming export — resolve the parked chunk sender
+  // so it may read and post the next chunk. Handled outside the try/switch
+  // because it produces no response of its own.
+  if (type === 'exportAck') {
+    if (typeof id !== 'number' || !Number.isFinite(id)) return;
+    const resolveAck = pendingExportAcks.get(id);
+    if (typeof resolveAck === 'function') {
+      pendingExportAcks.delete(id);
+      resolveAck(false);
+    }
+    return;
+  }
+
+  // Client abandoned the export (consumer error or stopped reading). Unpark
+  // the loop so it stops reading chunks and releases the OPFS file handle.
+  if (type === 'exportAbort') {
+    if (typeof id !== 'number' || !Number.isFinite(id)) return;
+    abortedExports.add(id);
+    const resolveAck = pendingExportAcks.get(id);
+    if (typeof resolveAck === 'function') {
+      pendingExportAcks.delete(id);
+      resolveAck(true);
+    }
+    return;
+  }
+
   try {
     let result;
 
@@ -132,9 +169,6 @@ self.onmessage = async (event: MessageEvent) => {
       }
 
       case 'insertLedgerFile': {
-        // Import LedgerChunkV2 dynamically in the worker
-        const { LedgerChunkV2, MerkleTree } = await import('@microsoft/ccf-ledger-parser');
-
         const { filename, fileSize, arrayBuffer, shouldVerify } = payload;
 
         log(`Processing ledger file: ${filename} (${fileSize} bytes), verify: ${shouldVerify !== false}`);
@@ -167,9 +201,8 @@ self.onmessage = async (event: MessageEvent) => {
         const ledgerChunk = new LedgerChunkV2(filename, arrayBuffer);
         
         // Use module-level Merkle tree state (persists across calls, avoids postMessage overhead)
-        // Cast via unknown since the type is dynamically imported
-        const merkleTree = shouldVerify !== false 
-          ? (currentMerkleTree as InstanceType<typeof MerkleTree> | undefined) 
+        const merkleTree = shouldVerify !== false
+          ? (currentMerkleTree ?? undefined)
           : undefined;
 
         // Define type for parsed transactions
@@ -196,9 +229,6 @@ self.onmessage = async (event: MessageEvent) => {
           verificationResult = { verified: false, transactionCount: transactionsToInsert.length };
           updatedTree = merkleTree || new MerkleTree();
         }
-
-        // Import CBOR decoder
-        const { cborArrayToText } = await import('@microsoft/ccf-ledger-parser');
 
         // Collect all data in memory first for bulk insert
         const txBinds: unknown[][] = [];
@@ -252,7 +282,7 @@ self.onmessage = async (event: MessageEvent) => {
 
           transactionCount++;
 
-          if (transactionCount % 1000 === 0) {
+          if (transactionCount % 10000 === 0) {
             log(`Parsed ${transactionCount} transactions...`);
           }
         }
@@ -289,8 +319,9 @@ self.onmessage = async (event: MessageEvent) => {
             txStmt.bind(txBinds[i] as any).step();
             txStmt.reset();
 
-            // Progress logging every 1000 inserts
-            if ((i + 1) % 1000 === 0) {
+            // Progress logging every 25000 inserts (keeps the console useful
+            // for long imports without serialising thousands of postMessage logs)
+            if ((i + 1) % 25000 === 0) {
               log(`Inserted ${i + 1}/${txBinds.length} transactions...`);
             }
           }
@@ -302,7 +333,7 @@ self.onmessage = async (event: MessageEvent) => {
             writeStmt.bind(writeBinds[i] as any).step();
             writeStmt.reset();
 
-            if ((i + 1) % 5000 === 0) {
+            if ((i + 1) % 50000 === 0) {
               log(`Inserted ${i + 1}/${writeBinds.length} writes...`);
             }
           }
@@ -324,8 +355,11 @@ self.onmessage = async (event: MessageEvent) => {
           writeStmt.finalize();
           deleteStmt.finalize();
 
-          // Refresh query-planner statistics so SQLite picks optimal indexes
-          db.exec('ANALYZE');
+          // NOTE: ANALYZE used to run here, once per file. For multi-file
+          // imports that meant N ANALYZE passes over a growing database —
+          // the dominant cost of importing a large MST ledger. The hook
+          // layer now triggers ANALYZE once at the end of a batch via the
+          // 'analyzeDatabase' worker message.
 
           log(`Completed: ${transactionCount} transactions inserted`);
 
@@ -463,6 +497,99 @@ self.onmessage = async (event: MessageEvent) => {
         currentMerkleTree = null;
         result = { success: true };
         break;
+      }
+
+      case 'analyzeDatabase': {
+        // Refresh SQLite query-planner statistics. Run once after a batch
+        // of insertLedgerFile calls so the planner picks optimal indexes
+        // for subsequent reads, without paying the N-times cost of doing
+        // it per file during the batch.
+        log('Running ANALYZE to refresh query-planner statistics...');
+        db.exec('ANALYZE');
+        log('ANALYZE complete');
+        result = { success: true };
+        break;
+      }
+
+      case 'exportDatabase': {
+        // Stream the live database to the main thread in chunks rather than
+        // allocating the entire file as a single Uint8Array (which OOMs on
+        // multi-GB databases). Strategy:
+        //   1. Checkpoint WAL so the OPFS file is fully up to date.
+        //   2. Get a File snapshot from the OPFS directory handle.
+        //   3. Read + transfer chunks (64 MB each) so peak memory stays bounded.
+        log('Exporting database (streaming)...');
+
+        // Flush WAL to the OPFS file
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+
+        if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+          throw new Error('Database export requires OPFS support (navigator.storage.getDirectory is unavailable).');
+        }
+        const opfsRoot = await navigator.storage.getDirectory();
+        const fileHandle = await opfsRoot.getFileHandle(DATABASE_FILENAME);
+        const file = await fileHandle.getFile();
+        const totalSize = file.size;
+        log(`Database file size: ${totalSize} bytes, streaming in chunks...`);
+
+        if (totalSize === 0) {
+          postMessage({
+            type: 'exportChunk',
+            id,
+            chunk: new ArrayBuffer(0),
+            offset: 0,
+            totalSize: 0,
+            done: true,
+          });
+          log('Export streaming complete: 0 bytes sent');
+          return;
+        }
+
+        const CHUNK_SIZE = 64 * 1024 * 1024; // 64 MB
+        let offset = 0;
+        while (offset < totalSize) {
+          const end = Math.min(offset + CHUNK_SIZE, totalSize);
+          const slice = file.slice(offset, end);
+          const arrayBuffer = await slice.arrayBuffer();
+          const done = end >= totalSize;
+          postMessage(
+            {
+              type: 'exportChunk',
+              id,
+              chunk: arrayBuffer,
+              offset,
+              totalSize,
+              done,
+            },
+            [arrayBuffer]
+          );
+          offset = end;
+
+          // Backpressure: wait for the client to ACK (i.e. finish writing) this
+          // chunk before reading and posting the next one. This bounds peak
+          // memory to a single in-flight chunk even for multi-GB databases.
+          if (!done) {
+            // Abort may have arrived before we parked; bail without waiting.
+            if (abortedExports.has(id)) {
+              abortedExports.delete(id);
+              log('Export aborted by client; releasing file handle');
+              return;
+            }
+            const aborted = await new Promise<boolean>((resolveAck) => {
+              pendingExportAcks.set(id, resolveAck);
+            });
+            if (aborted) {
+              abortedExports.delete(id);
+              log('Export aborted by client; releasing file handle');
+              return;
+            }
+          }
+        }
+
+        abortedExports.delete(id);
+        log(`Export streaming complete: ${totalSize} bytes sent`);
+        // Do NOT fall through to default postMessage — chunks already sent.
+        return;
       }
 
       case 'deleteDatabase': {

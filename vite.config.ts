@@ -7,6 +7,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 import path from 'path'
+import { mstLookupDevProxy } from './vite.lookup-proxy'
 
 const isGitHubPages = process.env.DEPLOY_TARGET === 'github-pages'
 
@@ -55,7 +56,10 @@ export default defineConfig({
         ]
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+        // `wasm` matters: the SCITT verifier and sqlite both ship as WebAssembly,
+        // and without it here they are fetched from the network on every load and
+        // the app stops working offline.
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024, // 3 MiB to accommodate large bundles
         runtimeCaching: [
           {
@@ -90,9 +94,28 @@ export default defineConfig({
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
     },
+    proxy: mstLookupDevProxy,
   },
   worker: {
     format: 'es'
+  },
+  build: {
+    // Emit separate .map files for every chunk (main bundle, workers, css).
+    // Browsers only fetch them when DevTools is open with sourcemaps enabled,
+    // so there is no runtime cost for ordinary users. Lets engineers step
+    // through original TypeScript (parser, DB worker, hooks) and gives App
+    // Insights symbolicated stack traces. Safe because the project is fully
+    // open source and the workspace packages already emit TS sourcemaps.
+    sourcemap: true,
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, 'index.html'),
+        // The MST lookup page calls the ledger services from the browser, and
+        // they allow the GitHub Pages origin only. Other targets (Azure Static
+        // Web Apps, the PWA) would ship a page that cannot load anything.
+        ...(isGitHubPages && { lookup: path.resolve(__dirname, 'lookup/index.html') }),
+      },
+    },
   },
   optimizeDeps: {
     exclude: ['@sqlite.org/sqlite-wasm']

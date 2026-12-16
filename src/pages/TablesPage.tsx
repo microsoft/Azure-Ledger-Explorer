@@ -46,7 +46,7 @@ import { getDatabaseSchema, TABLE_DESCRIPTIONS, CCF_TABLE_PREFIXES, SCITT_TABLES
 
 const SORTABLE_COLUMNS: TableLatestStateSortColumn[] = ['sequence', 'transactionId', 'keyName', 'value'];
 const DEFAULT_SORT_COLUMN: TableLatestStateSortColumn = 'sequence';
-const DEFAULT_SORT_DIRECTION: TableLatestStateSortDirection = 'asc';
+const DEFAULT_SORT_DIRECTION: TableLatestStateSortDirection = 'desc';
 
 
 
@@ -1182,6 +1182,7 @@ const TablesPage: React.FC = () => {
                                 <SearchBox
                                     placeholder="Search keys and values..."
                                     value={searchQuery}
+                                    data-testid="table-search-box"
                                     onChange={(_, data) => handleSearchChange(data?.value || '')}
                                 />
                             </div>
@@ -1371,6 +1372,7 @@ const TablesPage: React.FC = () => {
                                                                         <Button
                                                                             appearance="outline"
                                                                             size="small"
+                                                                            data-testid={`details-button-${kv.transactionId}`}
                                                                             onClick={() => handleTransactionSelect(kv.transactionId)}
                                                                         >
                                                                             <span>Details</span> <ChevronRightRegular />

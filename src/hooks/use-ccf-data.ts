@@ -3,7 +3,7 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient, QueryClient } from '@tanstack/react-query';
 import { useCallback, useSyncExternalStore } from 'react';
 import { CCFDatabase, DATABASE_FILENAME } from '@microsoft/ccf-database';
 import { getStorageQuota, checkStorageCapacity, estimateDatabaseSize } from '../utils/storage-quota';
@@ -286,8 +286,47 @@ export const useEnhancedStats = () => {
 /**
  * Hook to upload and parse a ledger file
  */
-export const useUploadLedgerFile = () => {
+/**
+ * Invalidate every query whose data may have changed after a ledger import.
+ *
+ * Hoisted into a helper so the batch-upload path in `useFileDrop.handleFiles`
+ * can call this once at the end of a multi-file import instead of paying the
+ * full invalidation cost (most importantly the `enhancedStats` full-table
+ * scan) after every single file.
+ *
+ * Exported for unit tests; not part of the public hook API.
+ */
+export const invalidateAfterImport = (queryClient: QueryClient): void => {
+  queryClient.invalidateQueries({ queryKey: queryKeys.ledgerFiles });
+  queryClient.invalidateQueries({ queryKey: queryKeys.stats });
+  queryClient.invalidateQueries({ queryKey: queryKeys.enhancedStats });
+  queryClient.invalidateQueries({ queryKey: queryKeys.ccfTables });
+  // Invalidate all transaction-related queries
+  queryClient.invalidateQueries({ predicate: (query) => 
+    Array.isArray(query.queryKey) && 
+    (query.queryKey[0] === 'transactions' || 
+     query.queryKey[0] === 'fileTransactions' || 
+     query.queryKey[0] === 'fileTransactionsCount' ||
+     query.queryKey[0] === 'transactionById')
+  });
+  // Invalidate all search queries
+  queryClient.invalidateQueries({ predicate: (query) => 
+    Array.isArray(query.queryKey) && (query.queryKey[0] === 'search' || query.queryKey[0] === 'searchByKeyOrValue')
+  });
+};
+
+/**
+ * Mutation hook to upload + parse a single ledger file.
+ *
+ * By default, after a successful upload this hook invalidates every query
+ * affected by an import. Callers that drive batch imports (such as
+ * `useFileDrop.handleFiles`) should pass `{ invalidateOnSuccess: false }` and
+ * call `invalidateAfterImport` once at the end of the batch to avoid the
+ * O(files * queries) refetch storm.
+ */
+export const useUploadLedgerFile = (options?: { invalidateOnSuccess?: boolean }) => {
   const queryClient = useQueryClient();
+  const invalidateOnSuccess = options?.invalidateOnSuccess !== false;
 
   return useMutation({
     mutationFn: async (params: { 
@@ -312,24 +351,10 @@ export const useUploadLedgerFile = () => {
     onSuccess: () => {
       // Track file upload
       trackEvent(TelemetryEvents.FILE_UPLOADED);
-      
-      // Final comprehensive invalidation after upload completes
-      queryClient.invalidateQueries({ queryKey: queryKeys.ledgerFiles });
-      queryClient.invalidateQueries({ queryKey: queryKeys.stats });
-      queryClient.invalidateQueries({ queryKey: queryKeys.enhancedStats });
-      queryClient.invalidateQueries({ queryKey: queryKeys.ccfTables });
-      // Invalidate all transaction-related queries
-      queryClient.invalidateQueries({ predicate: (query) => 
-        Array.isArray(query.queryKey) && 
-        (query.queryKey[0] === 'transactions' || 
-         query.queryKey[0] === 'fileTransactions' || 
-         query.queryKey[0] === 'fileTransactionsCount' ||
-         query.queryKey[0] === 'transactionById')
-      });
-      // Invalidate all search queries
-      queryClient.invalidateQueries({ predicate: (query) => 
-        Array.isArray(query.queryKey) && (query.queryKey[0] === 'search' || query.queryKey[0] === 'searchByKeyOrValue')
-      });
+
+      if (invalidateOnSuccess) {
+        invalidateAfterImport(queryClient);
+      }
     },
     onError: (error) => {
       console.error('Failed to upload and parse ledger file:', error);
@@ -420,6 +445,112 @@ export const useDropDatabase = () => {
 };
 
 /**
+ * Format a Date as `YYYYMMDD-HHmmss` in local time, suitable for filenames.
+ */
+const formatTimestampForFilename = (date: Date): string => {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+    '-',
+    pad(date.getHours()),
+    pad(date.getMinutes()),
+    pad(date.getSeconds()),
+  ].join('');
+};
+
+/**
+ * Trigger a browser file download for the given Blob using a synthesized
+ * anchor element. The created object URL is revoked after the click so the
+ * browser can release the backing buffer once the download is flushed.
+ *
+ * Exposed via a helper rather than inlined so tests can stub it.
+ */
+export const triggerBlobDownload = (blob: Blob, filename: string): void => {
+  const url = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = 'noopener';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } finally {
+    // Revoke on the next tick so the browser has a chance to start the
+    // download before we drop the URL reference.
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+};
+
+/**
+ * Hook to export the live SQLite database as a downloadable file.
+ *
+ * Produces a `ccf-ledger-YYYYMMDD-HHmmss.sqlite3` file suitable for opening in
+ * offline tools (sqlite3 CLI, DB Browser for SQLite, DataGrip, etc.).
+ *
+ * Uses streaming export: the worker reads 64 MB chunks from the OPFS file and
+ * transfers them to the main thread. On browsers that support the File System
+ * Access API (Chrome/Edge), chunks are streamed directly to disk via
+ * `showSaveFilePicker()` so peak memory stays ~64 MB regardless of DB size.
+ * On browsers without that API (Firefox), chunks are accumulated into a Blob
+ * and downloaded via anchor click (peak memory = DB size, same as before).
+ */
+export const useExportDatabase = () => {
+  return useMutation({
+    mutationFn: async () => {
+      const db = await getDatabase();
+      const filename = `ccf-ledger-${formatTimestampForFilename(new Date())}.sqlite3`;
+
+      // Try the streaming File System Access API path (Chrome/Edge 86+)
+      if ('showSaveFilePicker' in window) {
+        try {
+          const handle = await (window as unknown as {
+            showSaveFilePicker: (opts: unknown) => Promise<FileSystemFileHandle>;
+          }).showSaveFilePicker({
+            suggestedName: filename,
+            types: [{
+              description: 'SQLite Database',
+              accept: { 'application/x-sqlite3': ['.sqlite3'] },
+            }],
+          });
+          const writable = await handle.createWritable();
+          const { totalSize } = await db.exportDatabase(async (chunk) => {
+            await writable.write(chunk);
+          });
+          await writable.close();
+          return { filename, byteLength: totalSize };
+        } catch (err) {
+          // User cancelled the save dialog — not an error
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return { filename, byteLength: 0, cancelled: true };
+          }
+          throw err;
+        }
+      }
+
+      // Fallback: accumulate chunks into a Blob (peak memory = DB size)
+      const chunks: ArrayBuffer[] = [];
+      const { totalSize } = await db.exportDatabase(async (chunk) => {
+        chunks.push(chunk);
+      });
+      const blob = new Blob(chunks, { type: 'application/x-sqlite3' });
+      triggerBlobDownload(blob, filename);
+      return { filename, byteLength: totalSize };
+    },
+    onSuccess: ({ byteLength, cancelled }) => {
+      if (!cancelled) {
+        trackEvent(TelemetryEvents.DATABASE_EXPORTED, { byteLength });
+      }
+    },
+    onError: (error) => {
+      console.error('Failed to export database:', error);
+    },
+  });
+};
+
+/**
  * Progress information for file uploads
  */
 export interface FileUploadProgress {
@@ -458,7 +589,10 @@ function getUploadProgressSnapshot() {
  * Uses shared state so upload progress is visible across all components
  */
 export const useFileDrop = () => {
-  const uploadMutation = useUploadLedgerFile();
+  const queryClient = useQueryClient();
+  // Suppress per-file invalidation; the batch fires one invalidation at the
+  // end of `handleFiles` instead.
+  const uploadMutation = useUploadLedgerFile({ invalidateOnSuccess: false });
   
   // Subscribe to shared upload progress state
   const uploadProgress = useSyncExternalStore(
@@ -467,76 +601,155 @@ export const useFileDrop = () => {
     getUploadProgressSnapshot
   );
 
+  /**
+   * Shared per-batch processing core. Walks an async file source, runs each
+   * file through the upload worker, maintains the shared progress state,
+   * and on completion (success OR failure) invalidates queries and runs
+   * ANALYZE exactly once.
+   *
+   * The source is pulled lazily, so for the streaming MST download path,
+   * each `await source.next()` triggers the next chunk fetch. This caps
+   * peak memory at one in-flight file rather than the whole batch.
+   */
+  const processFiles = useCallback(async (
+    source: AsyncIterable<File>,
+    totalFiles: number,
+    allFileNames: string[],
+    options?: { shouldVerify?: boolean },
+  ) => {
+    const completedFiles = new Set<string>();
+    const shouldVerify = options?.shouldVerify !== false;
+
+    // Reset Merkle tree state before starting a new import sequence
+    // This ensures verification starts from a clean state
+    if (shouldVerify) {
+      const db = await getDatabase();
+      await db.resetMerkleState();
+    }
+
+    // Show all files immediately in the pending state
+    setSharedUploadProgress({
+      currentFileIndex: 0,
+      totalFiles,
+      currentFileName: '',
+      allFiles: allFileNames,
+      completedFiles: new Set(),
+      processingFile: null,
+    });
+
+    let processedAny = false;
+    try {
+      let i = 0;
+      for await (const file of source) {
+        if (file.size === 0) {
+          // Skip empty files (matches the original `f.size > 0` filter).
+          continue;
+        }
+        i++;
+
+        try {
+          // Update progress before processing
+          setSharedUploadProgress({
+            currentFileIndex: i,
+            totalFiles,
+            currentFileName: file.name,
+            allFiles: allFileNames,
+            completedFiles: new Set(completedFiles),
+            processingFile: file.name,
+          });
+
+          // Worker maintains Merkle tree state internally across calls
+          await uploadMutation.mutateAsync({
+            file,
+            shouldVerify,
+          });
+          processedAny = true;
+
+          // Mark as completed
+          completedFiles.add(file.name);
+          setSharedUploadProgress({
+            currentFileIndex: i,
+            totalFiles,
+            currentFileName: file.name,
+            allFiles: allFileNames,
+            completedFiles: new Set(completedFiles),
+            processingFile: null,
+          });
+        } catch (error) {
+          console.error(`Failed to process file ${file.name}:`, error);
+          // Re-throw to stop processing more files if there's an error.
+          // The finally block below will still clear progress and invalidate
+          // queries so the UI reflects any partially-imported files.
+          throw error;
+        }
+      }
+    } finally {
+      setSharedUploadProgress(null);
+      // Batch invalidation: even if the import failed partway through,
+      // some files may have committed and the UI must reflect that state.
+      invalidateAfterImport(queryClient);
+    }
+
+    // Refresh SQLite query-planner statistics once after the whole batch.
+    // Previously the worker ran ANALYZE per file; for a 50-file MST drop
+    // that's 50 ANALYZE passes over a growing DB. One pass at the end is
+    // both correct and dramatically faster.
+    if (processedAny) {
+      try {
+        const db = await getDatabase();
+        await db.analyzeDatabase();
+      } catch (analyzeErr) {
+        // ANALYZE is a query-planner optimization, not correctness-critical.
+        // Log and continue — queries will still work, just possibly with
+        // less optimal plans until ANALYZE next runs.
+        console.warn('Failed to refresh SQLite query-planner statistics:', analyzeErr);
+      }
+    }
+  }, [uploadMutation, queryClient]);
+
   const handleFiles = useCallback(async (
     files: FileList | File[], 
     options?: { shouldVerify?: boolean }
   ) => {
     const fileArray = Array.from(files).filter(f => f.size > 0);
-    const totalFiles = fileArray.length;
-    const allFiles = fileArray.map(f => f.name);
-    const completedFiles = new Set<string>();
-    const shouldVerify = options?.shouldVerify !== false;
-    
-    // Reset Merkle tree state before starting a new import sequence
-    // This ensures verification starts from a clean state
-    if (shouldVerify && totalFiles > 0) {
-      const db = await getDatabase();
-      await db.resetMerkleState();
+    if (fileArray.length === 0) {
+      // Nothing to import — no state changed, no invalidation needed.
+      return;
     }
-    
-    // Show all files immediately in the pending state
-    if (totalFiles > 0) {
-      setSharedUploadProgress({
-        currentFileIndex: 0,
-        totalFiles,
-        currentFileName: '',
-        allFiles,
-        completedFiles: new Set(),
-        processingFile: null,
-      });
+    // Wrap the eager array in an async iterable and route through the same
+    // streaming core. Memory and behavior are unchanged from the original
+    // array path because the iterable yields synchronously from a closure.
+    async function* asyncOfArray(): AsyncGenerator<File> {
+      for (const f of fileArray) yield f;
     }
-    
-    for (let i = 0; i < fileArray.length; i++) {
-      const file = fileArray[i];
-      try {
-        // Update progress before processing
-        setSharedUploadProgress({
-          currentFileIndex: i + 1,
-          totalFiles,
-          currentFileName: file.name,
-          allFiles,
-          completedFiles: new Set(completedFiles),
-          processingFile: file.name,
-        });
-        
-        // Worker maintains Merkle tree state internally across calls
-        await uploadMutation.mutateAsync({
-          file,
-          shouldVerify,
-        });
-        
-        // Mark as completed
-        completedFiles.add(file.name);
-        setSharedUploadProgress({
-          currentFileIndex: i + 1,
-          totalFiles,
-          currentFileName: file.name,
-          allFiles,
-          completedFiles: new Set(completedFiles),
-          processingFile: null,
-        });
-      } catch (error) {
-        console.error(`Failed to process file ${file.name}:`, error);
-        // Clear progress on error
-        setSharedUploadProgress(null);
-        // Re-throw to stop processing more files if there's an error
-        throw error;
-      }
-    }
-    
-    // Clear progress when all done
-    setSharedUploadProgress(null);
-  }, [uploadMutation]);
+    await processFiles(
+      asyncOfArray(),
+      fileArray.length,
+      fileArray.map(f => f.name),
+      options,
+    );
+  }, [processFiles]);
+
+  /**
+   * Streaming counterpart to {@link handleFiles}. Pulls files from `source`
+   * one at a time and processes each through the worker before requesting
+   * the next. Designed for the MST download path where eagerly holding all
+   * downloaded `Blob`s in memory (e.g., 1.47 GB across 46 chunks for
+   * esrp-cts-cp) OOMs the tab.
+   *
+   * Caller must provide `totalFiles` and `expectedFileNames` up front so the
+   * progress UI can show the full batch ("file 3 of 46") instead of
+   * counting up as downloads complete.
+   */
+  const handleFilesStream = useCallback(async (
+    source: AsyncIterable<File>,
+    totalFiles: number,
+    expectedFileNames: string[],
+    options?: { shouldVerify?: boolean },
+  ) => {
+    if (totalFiles <= 0) return;
+    await processFiles(source, totalFiles, expectedFileNames, options);
+  }, [processFiles]);
 
   const handleDrop = useCallback((event: React.DragEvent<HTMLElement>) => {
     event.preventDefault();
@@ -553,6 +766,7 @@ export const useFileDrop = () => {
     handleDrop,
     handleDragOver,
     handleFiles,
+    handleFilesStream,
     isUploading: uploadMutation.isPending,
     uploadError: uploadMutation.error,
     uploadProgress,

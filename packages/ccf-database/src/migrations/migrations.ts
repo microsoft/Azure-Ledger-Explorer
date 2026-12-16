@@ -5,6 +5,7 @@
 
 import type { Database as SQLiteDB } from '@sqlite.org/sqlite-wasm';
 import { migration as migration001 } from './001_initial';
+import { migration as migration002 } from './002_map_sequence_indexes';
 import type { Migration } from '../types/migration-types';
 
 /**
@@ -12,8 +13,9 @@ import type { Migration } from '../types/migration-types';
  */
 const migrations: Migration[] = [
   { ...migration001, version: 1 },
+  { ...migration002, version: 2 },
   // Add future migrations here:
-  // { ...migration002, version: 2 },
+  // { ...migration003, version: 3 },
 ];
 
 /**
@@ -23,7 +25,7 @@ const migrations: Migration[] = [
 export const PERFORMANCE_PRAGMAS = [
   'PRAGMA journal_mode = WAL',
   'PRAGMA synchronous = NORMAL',
-  'PRAGMA cache_size = -10000',
+  'PRAGMA cache_size = -65536',
   'PRAGMA temp_store = MEMORY',
   'PRAGMA mmap_size = 67108864',
   'PRAGMA page_size = 8192',
